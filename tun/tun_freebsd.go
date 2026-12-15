@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -19,10 +20,11 @@ import (
 )
 
 const (
-	_TUNSIFHEAD = 0x80047460
-	_TUNSIFMODE = 0x8004745e
-	_TUNGIFNAME = 0x4020745d
-	_TUNSIFPID  = 0x2000745f
+	_TUNSIFHEAD    = 0x80047460
+	_TUNSIFMODE    = 0x8004745e
+	_TUNGIFNAME    = 0x4020745d
+	_TUNSIFPID     = 0x2000745f
+	_TUNSTRANSIENT = 0x80047462
 
 	_SIOCGIFINFO_IN6        = 0xc048696c
 	_SIOCSIFINFO_IN6        = 0xc048696d
@@ -50,6 +52,21 @@ type ifreqMtu struct {
 	_    [12]byte
 }
 
+// Iface requests with flags
+type ifreqFlags struct {
+	Name  [unix.IFNAMSIZ]byte
+	Flags [2]uint16
+	_     [12]byte
+}
+
+// Iface group requests (struct ifgroupreq)
+type ifgroupreq struct {
+	Name   [unix.IFNAMSIZ]byte
+	Len    uint32
+	Groups uintptr
+	_      [unix.IFNAMSIZ - unsafe.Sizeof(uintptr(0))]byte
+}
+
 // ND6 flag manipulation
 type nd6Req struct {
 	Name          [unix.IFNAMSIZ]byte
@@ -73,6 +90,7 @@ type NativeTun struct {
 	events      chan Event
 	errors      chan error
 	routeSocket int
+	persist     bool
 	closeOnce   sync.Once
 }
 
@@ -159,6 +177,173 @@ func tunDestroy(name string) error {
 	return nil
 }
 
+func tunDown(name string) error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+
+	var ifr ifreqFlags
+	copy(ifr.Name[:], name)
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.SIOCGIFFLAGS), uintptr(unsafe.Pointer(&ifr))); errno != 0 {
+		return fmt.Errorf("failed to get flags for %s: %w", name, errno)
+	}
+	if ifr.Flags[0]&unix.IFF_UP == 0 {
+		return nil
+	}
+	ifr.Flags[0] &^= unix.IFF_UP
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.SIOCSIFFLAGS), uintptr(unsafe.Pointer(&ifr))); errno != 0 {
+		return fmt.Errorf("failed to bring down %s: %w", name, errno)
+	}
+	return nil
+}
+
+func tunRename(oldName, newName string) error {
+	confd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(confd)
+
+	var newnp [unix.IFNAMSIZ]byte
+	copy(newnp[:], newName)
+	var ifr ifreqPtr
+	copy(ifr.Name[:], oldName)
+	ifr.Data = uintptr(unsafe.Pointer(&newnp[0]))
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(confd), uintptr(unix.SIOCSIFNAME), uintptr(unsafe.Pointer(&ifr))); errno != 0 {
+		return fmt.Errorf("Failed to rename %s to %s: %w", oldName, newName, errno)
+	}
+	return nil
+}
+
+func tunHasGroup(name, group string) (bool, error) {
+	if len(name) >= unix.IFNAMSIZ {
+		return false, errors.New("interface name too long")
+	}
+
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var ifgr ifgroupreq
+		copy(ifgr.Name[:], name)
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.SIOCGIFGROUP), uintptr(unsafe.Pointer(&ifgr))); errno != 0 {
+			return false, fmt.Errorf("failed to query groups for %s: %w", name, errno)
+		}
+		count := int(ifgr.Len / unix.IFNAMSIZ)
+		if count == 0 {
+			return false, nil
+		}
+
+		groups := make([][unix.IFNAMSIZ]byte, count)
+		ifgr.Len = uint32(len(groups) * unix.IFNAMSIZ)
+		ifgr.Groups = uintptr(unsafe.Pointer(&groups[0]))
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.SIOCGIFGROUP), uintptr(unsafe.Pointer(&ifgr)))
+		runtime.KeepAlive(groups)
+		if errno == unix.EINVAL && attempt == 0 {
+			continue
+		}
+		if errno != 0 {
+			return false, fmt.Errorf("failed to get groups for %s: %w", name, errno)
+		}
+
+		for i := range groups {
+			if unix.ByteSliceToString(groups[i][:]) == group {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	return false, fmt.Errorf("failed to get groups for %s: group list changed concurrently", name)
+}
+
+func configureTun(tunFile *os.File, ifaceName string, persist bool) error {
+	tun := NativeTun{tunFile: tunFile}
+
+	// Enable ifhead mode, otherwise tun will complain if it gets a non-AF_INET packet
+	ifheadmode := 1
+	var errno syscall.Errno
+	tun.operateOnFd(func(fd uintptr) {
+		_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, _TUNSIFHEAD, uintptr(unsafe.Pointer(&ifheadmode)))
+	})
+	if errno != 0 {
+		return fmt.Errorf("unable to put into IFHEAD mode: %w", errno)
+	}
+
+	// Get out of PTP mode.
+	ifflags := syscall.IFF_BROADCAST | syscall.IFF_MULTICAST
+	tun.operateOnFd(func(fd uintptr) {
+		_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, uintptr(_TUNSIFMODE), uintptr(unsafe.Pointer(&ifflags)))
+	})
+	if errno != 0 {
+		return fmt.Errorf("unable to put into IFF_BROADCAST mode: %w", errno)
+	}
+
+	if persist {
+		// Clear TUN_TRANSIENT so FreeBSD tundtor keeps the interface intact on close.
+		// Older FreeBSD kernels (14.x) do not implement TUNSTRANSIENT (ENOTTY) and
+		// already preserve TUN interfaces by default.
+		transient := 0
+		tun.operateOnFd(func(fd uintptr) {
+			_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, _TUNSTRANSIENT, uintptr(unsafe.Pointer(&transient)))
+		})
+		if errno != 0 && errno != unix.ENOTTY {
+			return fmt.Errorf("unable to clear TUN_TRANSIENT flag: %w", errno)
+		}
+	}
+
+	// Disable link-local v6, not just because WireGuard doesn't do that anyway, but
+	// also because there are serious races with attaching and detaching LLv6 addresses
+	// in relation to interface lifetime within the FreeBSD kernel.
+	confd6, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(confd6)
+	var ndireq nd6Req
+	copy(ndireq.Name[:], ifaceName)
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(confd6), uintptr(_SIOCGIFINFO_IN6), uintptr(unsafe.Pointer(&ndireq)))
+	if errno != 0 {
+		return fmt.Errorf("unable to get nd6 flags for %s: %w", ifaceName, errno)
+	}
+	ndireq.Flags = ndireq.Flags &^ _ND6_IFF_AUTO_LINKLOCAL
+	ndireq.Flags = ndireq.Flags | _ND6_IFF_NO_DAD
+	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(confd6), uintptr(_SIOCSIFINFO_IN6), uintptr(unsafe.Pointer(&ndireq)))
+	if errno != 0 {
+		return fmt.Errorf("unable to set nd6 flags for %s: %w", ifaceName, errno)
+	}
+
+	return nil
+}
+
+func validatePersistentName(name string) error {
+	if name == "" {
+		return errors.New("interface name is empty")
+	}
+	if len(name) > unix.IFNAMSIZ-1 {
+		return errors.New("interface name too long")
+	}
+	if name[0] == '.' || name[0] == '-' {
+		return fmt.Errorf("invalid interface name %q", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		valid := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.'
+		if !valid {
+			return fmt.Errorf("invalid interface name %q", name)
+		}
+	}
+	return nil
+}
+
 func CreateTUN(name string, mtu int) (Device, error) {
 	if len(name) > unix.IFNAMSIZ-1 {
 		return nil, errors.New("interface name too long")
@@ -185,87 +370,166 @@ func CreateTUN(name string, mtu int) (Device, error) {
 		return nil, err
 	}
 
-	// Enable ifhead mode, otherwise tun will complain if it gets a non-AF_INET packet
-	ifheadmode := 1
-	var errno syscall.Errno
-	tun.operateOnFd(func(fd uintptr) {
-		_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, _TUNSIFHEAD, uintptr(unsafe.Pointer(&ifheadmode)))
-	})
-
-	if errno != 0 {
-		tunFile.Close()
-		tunDestroy(assignedName)
-		return nil, fmt.Errorf("unable to put into IFHEAD mode: %w", errno)
-	}
-
-	// Get out of PTP mode.
-	ifflags := syscall.IFF_BROADCAST | syscall.IFF_MULTICAST
-	tun.operateOnFd(func(fd uintptr) {
-		_, _, errno = unix.Syscall(unix.SYS_IOCTL, fd, uintptr(_TUNSIFMODE), uintptr(unsafe.Pointer(&ifflags)))
-	})
-
-	if errno != 0 {
-		tunFile.Close()
-		tunDestroy(assignedName)
-		return nil, fmt.Errorf("unable to put into IFF_BROADCAST mode: %w", errno)
-	}
-
-	// Disable link-local v6, not just because WireGuard doesn't do that anyway, but
-	// also because there are serious races with attaching and detaching LLv6 addresses
-	// in relation to interface lifetime within the FreeBSD kernel.
-	confd6, err := unix.Socket(unix.AF_INET6, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
+	if err := configureTun(tunFile, assignedName, false); err != nil {
 		tunFile.Close()
 		tunDestroy(assignedName)
 		return nil, err
 	}
-	defer unix.Close(confd6)
-	var ndireq nd6Req
-	copy(ndireq.Name[:], assignedName)
-	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(confd6), uintptr(_SIOCGIFINFO_IN6), uintptr(unsafe.Pointer(&ndireq)))
-	if errno != 0 {
-		tunFile.Close()
-		tunDestroy(assignedName)
-		return nil, fmt.Errorf("unable to get nd6 flags for %s: %w", assignedName, errno)
-	}
-	ndireq.Flags = ndireq.Flags &^ _ND6_IFF_AUTO_LINKLOCAL
-	ndireq.Flags = ndireq.Flags | _ND6_IFF_NO_DAD
-	_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(confd6), uintptr(_SIOCSIFINFO_IN6), uintptr(unsafe.Pointer(&ndireq)))
-	if errno != 0 {
-		tunFile.Close()
-		tunDestroy(assignedName)
-		return nil, fmt.Errorf("unable to set nd6 flags for %s: %w", assignedName, errno)
-	}
 
 	if name != "" {
-		confd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-		if err != nil {
+		if err := tunRename(assignedName, name); err != nil {
 			tunFile.Close()
 			tunDestroy(assignedName)
 			return nil, err
 		}
-		defer unix.Close(confd)
-		var newnp [unix.IFNAMSIZ]byte
-		copy(newnp[:], name)
-		var ifr ifreqPtr
-		copy(ifr.Name[:], assignedName)
-		ifr.Data = uintptr(unsafe.Pointer(&newnp[0]))
-		_, _, errno = unix.Syscall(unix.SYS_IOCTL, uintptr(confd), uintptr(unix.SIOCSIFNAME), uintptr(unsafe.Pointer(&ifr)))
-		if errno != 0 {
+	}
+
+	return createTUNFromFile(tunFile, mtu, false)
+}
+
+// CreatePersistentTUN opens an existing TUN interface named name, or creates a
+// new non-transient TUN interface with that name. Unlike CreateTUN, Close will
+// release the device fd without destroying the interface, preserving its
+// ifindex, groups, and packet filter bindings across restarts.
+func CreatePersistentTUN(name string, mtu int) (Device, error) {
+	if err := validatePersistentName(name); err != nil {
+		return nil, err
+	}
+
+	if iface, _ := net.InterfaceByName(name); iface != nil {
+		// Validate that the existing interface is an L3 tun device before
+		// opening /dev/<name>: FreeBSD's tap driver shares if_tuntap and brings
+		// a tap interface DOWN on close, so even opening and closing a tap
+		// would disrupt it.
+		if len(iface.HardwareAddr) != 0 {
+			return nil, fmt.Errorf("interface %s is not a tun device", name)
+		}
+		isTun, err := tunHasGroup(name, "tun")
+		if err != nil {
+			return nil, err
+		}
+		if !isTun {
+			return nil, fmt.Errorf("interface %s is not a tun device", name)
+		}
+
+		// Open /dev/<name> first so FreeBSD's exclusive open (EBUSY) guards an
+		// interface already held by another process before we touch its flags.
+		tunFile, err := os.OpenFile("/dev/"+name, unix.O_RDWR|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		info, err := tunFile.Stat()
+		if err != nil {
+			tunFile.Close()
+			return nil, err
+		}
+		if info.Mode()&os.ModeCharDevice == 0 {
+			tunFile.Close()
+			return nil, fmt.Errorf("/dev/%s is not a character device", name)
+		}
+
+		// Confirm the opened device actually backs the named tun interface
+		// via TUNGIFNAME before changing interface flags.
+		sysconn, err := tunFile.SyscallConn()
+		if err != nil {
+			tunFile.Close()
+			return nil, fmt.Errorf("unable to inspect /dev/%s: %w", name, err)
+		}
+		var devName string
+		var nameErr error
+		if err := sysconn.Control(func(fd uintptr) {
+			devName, nameErr = tunName(fd)
+		}); err != nil {
+			tunFile.Close()
+			return nil, fmt.Errorf("unable to control /dev/%s: %w", name, err)
+		}
+		if nameErr != nil {
+			tunFile.Close()
+			return nil, fmt.Errorf("/dev/%s is not a tun device: %w", name, nameErr)
+		}
+		if devName != name {
+			tunFile.Close()
+			return nil, fmt.Errorf("/dev/%s refers to interface %s, expected %s", name, devName, name)
+		}
+
+		// FreeBSD returns EBUSY from TUNSIFMODE if IFF_UP is still set.
+		if err := tunDown(name); err != nil {
+			tunFile.Close()
+			return nil, err
+		}
+		if err := configureTun(tunFile, name, true); err != nil {
+			tunFile.Close()
+			return nil, err
+		}
+		return createTUNFromFile(tunFile, mtu, true)
+	}
+
+	tunFile, err := os.OpenFile("/dev/tun", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	tun := NativeTun{tunFile: tunFile}
+	var assignedName string
+	tun.operateOnFd(func(fd uintptr) {
+		assignedName, err = tunName(fd)
+	})
+	if err != nil {
+		tunFile.Close()
+		return nil, err
+	}
+
+	if err := configureTun(tunFile, assignedName, true); err != nil {
+		tunFile.Close()
+		tunDestroy(assignedName)
+		return nil, err
+	}
+
+	if assignedName != name {
+		if err := tunRename(assignedName, name); err != nil {
 			tunFile.Close()
 			tunDestroy(assignedName)
-			return nil, fmt.Errorf("Failed to rename %s to %s: %w", assignedName, name, errno)
+			return nil, err
 		}
 	}
 
-	return CreateTUNFromFile(tunFile, mtu)
+	// Verify /dev/<name> resolves to the newly created TUN device so later
+	// CreatePersistentTUN calls can reopen it (FreeBSD's tunrename ignores
+	// devfs alias creation errors such as EEXIST for /dev/null).
+	tunInfo, err := tunFile.Stat()
+	if err != nil {
+		tunFile.Close()
+		tunDestroy(name)
+		return nil, err
+	}
+	devInfo, err := os.Stat("/dev/" + name)
+	if err != nil || !os.SameFile(tunInfo, devInfo) {
+		tunFile.Close()
+		tunDestroy(name)
+		if err != nil {
+			return nil, fmt.Errorf("unable to verify /dev/%s after rename: %w", name, err)
+		}
+		return nil, fmt.Errorf("/dev/%s does not resolve to newly created tun interface", name)
+	}
+
+	dev, err := createTUNFromFile(tunFile, mtu, true)
+	if err != nil {
+		tunDestroy(name)
+		return nil, err
+	}
+	return dev, nil
 }
 
 func CreateTUNFromFile(file *os.File, mtu int) (Device, error) {
+	return createTUNFromFile(file, mtu, false)
+}
+
+func createTUNFromFile(file *os.File, mtu int, persist bool) (Device, error) {
 	tun := &NativeTun{
 		tunFile: file,
 		events:  make(chan Event, 10),
 		errors:  make(chan error, 1),
+		persist: persist,
 	}
 
 	var errno syscall.Errno
@@ -379,7 +643,9 @@ func (tun *NativeTun) Close() error {
 	var err1, err2, err3 error
 	tun.closeOnce.Do(func() {
 		err1 = tun.tunFile.Close()
-		err2 = tunDestroy(tun.name)
+		if !tun.persist {
+			err2 = tunDestroy(tun.name)
+		}
 		if tun.routeSocket != -1 {
 			unix.Shutdown(tun.routeSocket, unix.SHUT_RDWR)
 			err3 = unix.Close(tun.routeSocket)
