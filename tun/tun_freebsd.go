@@ -485,10 +485,31 @@ func CreatePersistentTUN(name string, mtu int) (Device, error) {
 		return nil, err
 	}
 
-	if err := tunRename(assignedName, name); err != nil {
+	if assignedName != name {
+		if err := tunRename(assignedName, name); err != nil {
+			tunFile.Close()
+			tunDestroy(assignedName)
+			return nil, err
+		}
+	}
+
+	// Verify /dev/<name> resolves to the newly created TUN device so later
+	// CreatePersistentTUN calls can reopen it (FreeBSD's tunrename ignores
+	// devfs alias creation errors such as EEXIST for /dev/null).
+	tunInfo, err := tunFile.Stat()
+	if err != nil {
 		tunFile.Close()
-		tunDestroy(assignedName)
+		tunDestroy(name)
 		return nil, err
+	}
+	devInfo, err := os.Stat("/dev/" + name)
+	if err != nil || !os.SameFile(tunInfo, devInfo) {
+		tunFile.Close()
+		tunDestroy(name)
+		if err != nil {
+			return nil, fmt.Errorf("unable to verify /dev/%s after rename: %w", name, err)
+		}
+		return nil, fmt.Errorf("/dev/%s does not resolve to newly created tun interface", name)
 	}
 
 	dev, err := createTUNFromFile(tunFile, mtu, true)
