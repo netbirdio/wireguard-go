@@ -19,19 +19,26 @@ import (
 	"github.com/netbirdio/wireguard-go/tun/tuntest"
 )
 
-// initiationCountingBind counts the handshake initiations a device puts on the wire.
+// initiationCountingBind counts the handshake initiations a device puts on the wire and the
+// sends the underlying bind rejected.
 type initiationCountingBind struct {
 	conn.Bind
 	initiations atomic.Int32
+	sendErrors  atomic.Int32
 }
 
 func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	err := b.Bind.Send(bufs, ep)
+	if err != nil {
+		b.sendErrors.Add(1)
+		return err
+	}
 	for _, buf := range bufs {
 		if len(buf) >= 4 && binary.LittleEndian.Uint32(buf) == MessageInitiationType {
 			b.initiations.Add(1)
 		}
 	}
-	return b.Bind.Send(bufs, ep)
+	return nil
 }
 
 // idleEndpoint stands for the placeholder endpoint an idle peer points at until it is woken.
@@ -78,6 +85,9 @@ func expectInitiations(t *testing.T, bind *initiationCountingBind, want int32, w
 	if got := bind.initiations.Load(); got != want {
 		t.Fatalf("%s: %d handshake initiations after settling, want %d", what, got, want)
 	}
+	if got := bind.sendErrors.Load(); got != 0 {
+		t.Fatalf("%s: %d sends were rejected by the bind", what, got)
+	}
 }
 
 // A woken peer is given its endpoint and the persistent keepalive in one update. A second
@@ -90,7 +100,7 @@ func TestEndpointAndKeepaliveInOneUpdateSendOneInitiation(t *testing.T) {
 	t.Run("uapi", func(t *testing.T) {
 		dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
 
-		err := dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:2\npersistent_keepalive_interval=25\n", hex.EncodeToString(peerKey[:])))
+		err := dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:1\npersistent_keepalive_interval=25\n", hex.EncodeToString(peerKey[:])))
 		if err != nil {
 			t.Fatalf("wake peer: %v", err)
 		}
@@ -103,7 +113,7 @@ func TestEndpointAndKeepaliveInOneUpdateSendOneInitiation(t *testing.T) {
 
 		keepalive := 25 * time.Second
 		err := dev.ConfigurePeer(peerKey, PeerConfig{
-			Endpoint:            testEndpoint(t, dev, "127.0.0.1:2"),
+			Endpoint:            testEndpoint(t, dev, "127.0.0.1:1"),
 			PersistentKeepalive: &keepalive,
 			AllowedIPs:          []netip.Prefix{netip.MustParsePrefix("1.0.0.2/32")},
 		})
@@ -118,7 +128,7 @@ func TestEndpointChangeAloneSendsOneInitiation(t *testing.T) {
 	peerKey := randomPublicKey(t)
 	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
 
-	if err := dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:2\n", hex.EncodeToString(peerKey[:]))); err != nil {
+	if err := dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:1\n", hex.EncodeToString(peerKey[:]))); err != nil {
 		t.Fatalf("set endpoint: %v", err)
 	}
 	expectInitiations(t, bind, 1, "endpoint change without keepalive")
@@ -126,7 +136,7 @@ func TestEndpointChangeAloneSendsOneInitiation(t *testing.T) {
 
 func TestKeepaliveAloneSendsOneInitiation(t *testing.T) {
 	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint=127.0.0.1:2")
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint=127.0.0.1:1")
 	expectInitiations(t, bind, 0, "peer with an endpoint and nothing to send")
 
 	if err := dev.IpcSet(fmt.Sprintf("public_key=%s\npersistent_keepalive_interval=25\n", hex.EncodeToString(peerKey[:]))); err != nil {
