@@ -188,7 +188,22 @@ func (peer *Peer) setEndpoint(endpoint conn.Endpoint) bool {
 		(peer.endpoint.val != nil && peer.endpoint.val.DstToString() != endpoint.DstToString())
 	peer.endpoint.val = endpoint
 	peer.endpoint.cleared = false
+	if changed {
+		peer.endpoint.changedAt = time.Now()
+	}
 	return changed
+}
+
+// initiatedSinceEndpointChange reports whether a handshake message was sent after the
+// endpoint last changed, and therefore already went to the new address.
+func (peer *Peer) initiatedSinceEndpointChange() bool {
+	peer.endpoint.Lock()
+	changedAt := peer.endpoint.changedAt
+	peer.endpoint.Unlock()
+
+	peer.handshake.mutex.RLock()
+	defer peer.handshake.mutex.RUnlock()
+	return peer.handshake.lastSentHandshake.After(changedAt)
 }
 
 func (peer *Peer) setPersistentKeepalive(secs uint32) bool {

@@ -31,6 +31,8 @@ type Peer struct {
 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
 		disableRoaming bool
 		cleared        bool
+		// changedAt is when val last replaced another endpoint.
+		changedAt time.Time
 	}
 
 	timers struct {

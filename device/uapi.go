@@ -269,7 +269,8 @@ func (peer *ipcSetPeer) handlePostConfig() {
 		// send time, so it goes first: the handshake the keepalive below would start is then
 		// throttled. In the other order both go out, the second one replaces the first one's
 		// handshake state and the response to the first is dropped as stale.
-		if peer.endpointChanged && peer.needsHandshake() {
+		// A packet from the data path may have started one since the endpoint was set.
+		if peer.endpointChanged && peer.needsHandshake() && !peer.initiatedSinceEndpointChange() {
 			peer.SendHandshakeInitiationOnEndpointChange()
 		}
 		if peer.pkaOn {
@@ -297,6 +298,10 @@ func (device *Device) handlePublicKeyLine(peer *ipcSetPeer, value string) error 
 	} else {
 		peer.Peer = device.LookupPeer(publicKey)
 	}
+
+	// The flags describe the previous peer section.
+	peer.pkaOn = false
+	peer.endpointChanged = false
 
 	peer.created = peer.Peer == nil
 	if peer.created {
@@ -351,13 +356,10 @@ func (device *Device) handlePeerLine(peer *ipcSetPeer, key, value string) error 
 		if err != nil {
 			return ipcErrorf(ipc.IpcErrorInvalid, "failed to set endpoint %v: %w", value, err)
 		}
-		peer.endpoint.Lock()
-		// Only an actual change of an existing endpoint triggers a handshake.
-		if peer.endpoint.val != nil && peer.endpoint.val.DstToString() != endpoint.DstToString() {
+		// Only replacing an existing or cleared endpoint triggers a handshake.
+		if peer.setEndpoint(endpoint) {
 			peer.endpointChanged = true
 		}
-		peer.endpoint.val = endpoint
-		peer.endpoint.Unlock()
 
 	case "persistent_keepalive_interval":
 		device.log.Verbosef("%v - UAPI: Updating persistent keepalive interval", peer.Peer)

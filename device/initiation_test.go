@@ -144,3 +144,49 @@ func TestKeepaliveAloneSendsOneInitiation(t *testing.T) {
 	}
 	expectInitiations(t, bind, 1, "keepalive without an endpoint change")
 }
+
+func TestPeerSectionFlagsDoNotCarryOver(t *testing.T) {
+	first := randomPublicKey(t)
+	second := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, first, "endpoint="+idleEndpoint)
+
+	add := fmt.Sprintf("public_key=%s\nallowed_ip=1.0.0.3/32\nendpoint=127.0.0.1:1\n", hex.EncodeToString(second[:]))
+	if err := dev.IpcSet(add); err != nil {
+		t.Fatalf("add second peer: %v", err)
+	}
+
+	// Only the first peer changes its endpoint, the second is merely named.
+	update := fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:1\npublic_key=%s\n", hex.EncodeToString(first[:]), hex.EncodeToString(second[:]))
+	if err := dev.IpcSet(update); err != nil {
+		t.Fatalf("update peers: %v", err)
+	}
+	expectInitiations(t, bind, 1, "one of two peers changed its endpoint")
+}
+
+func TestEndpointAfterClearOverUAPISendsOneInitiation(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	dev.LookupPeer(peerKey).ClearEndpoint()
+
+	if err := dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:1\n", hex.EncodeToString(peerKey[:]))); err != nil {
+		t.Fatalf("set endpoint: %v", err)
+	}
+	expectInitiations(t, bind, 1, "endpoint set after clearing it")
+}
+
+// An outbound packet can start a handshake after the new endpoint is stored but before the
+// update's own initiation runs. The steps are driven by hand to hit that window.
+func TestDataPathInitiationDuringEndpointChangeIsNotRepeated(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	if err := peer.SendHandshakeInitiation(false); err != nil {
+		t.Fatalf("data path initiation: %v", err)
+	}
+	state.handlePostConfig()
+
+	expectInitiations(t, bind, 1, "initiation from the data path during an endpoint change")
+}
