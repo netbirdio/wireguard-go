@@ -265,11 +265,15 @@ func (peer *ipcSetPeer) handlePostConfig() {
 	}
 	if peer.device.isUp() {
 		peer.Start()
-		if peer.pkaOn {
-			peer.SendKeepalive()
-		}
+		// The endpoint-change initiation bypasses the RekeyTimeout throttle and records the
+		// send time, so it goes first: the handshake the keepalive below would start is then
+		// throttled. In the other order both go out, the second one replaces the first one's
+		// handshake state and the response to the first is dropped as stale.
 		if peer.endpointChanged && peer.needsHandshake() {
 			peer.SendHandshakeInitiationOnEndpointChange()
+		}
+		if peer.pkaOn {
+			peer.SendKeepalive()
 		}
 		peer.SendStagedPackets()
 	}
