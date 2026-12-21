@@ -175,6 +175,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	}
 	peer.handshake.mutex.RUnlock()
 
+	peer.initiation.Lock()
+	defer peer.initiation.Unlock()
+
 	peer.handshake.mutex.Lock()
 	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.Unlock()
@@ -187,7 +190,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 }
 
 // sendHandshakeInitiation transmits the initiation; the caller owns the
-// RekeyTimeout throttle and lastSentHandshake.
+// RekeyTimeout throttle and lastSentHandshake, and holds the initiation lock.
 func (peer *Peer) sendHandshakeInitiation() error {
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
@@ -204,9 +207,15 @@ func (peer *Peer) sendHandshakeInitiation() error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
+	// Read before sending: an endpoint replaced in between leaves the older generation
+	// recorded, which costs one more initiation rather than a missing one.
+	generation := peer.endpointGeneration()
+
 	err = peer.SendBuffers([][]byte{packet})
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
+	} else {
+		peer.initiation.sentTo = generation
 	}
 	peer.timersHandshakeInitiated()
 
@@ -226,6 +235,27 @@ func (peer *Peer) needsHandshake() bool {
 // endpoint, skipping the RekeyTimeout throttle since any in-flight retry is
 // timed against the old address.
 func (peer *Peer) SendHandshakeInitiationOnEndpointChange() error {
+	peer.initiation.Lock()
+	defer peer.initiation.Unlock()
+
+	return peer.forceHandshakeInitiation()
+}
+
+// initiateOnEndpointChange is SendHandshakeInitiationOnEndpointChange unless an
+// initiation already reached the current endpoint.
+func (peer *Peer) initiateOnEndpointChange() error {
+	peer.initiation.Lock()
+	defer peer.initiation.Unlock()
+
+	if peer.initiation.sentTo == peer.endpointGeneration() {
+		return nil
+	}
+	return peer.forceHandshakeInitiation()
+}
+
+// forceHandshakeInitiation sends regardless of RekeyTimeout; the caller holds the
+// initiation lock.
+func (peer *Peer) forceHandshakeInitiation() error {
 	peer.timers.handshakeAttempts.Store(0)
 
 	peer.handshake.mutex.Lock()

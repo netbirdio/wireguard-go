@@ -8,8 +8,10 @@ package device
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,9 +27,24 @@ type initiationCountingBind struct {
 	conn.Bind
 	initiations atomic.Int32
 	sendErrors  atomic.Int32
+	// failNext makes the next send fail. entered and release, when set, hold a send
+	// until the test lets it go.
+	failNext atomic.Bool
+	entered  chan struct{}
+	release  chan struct{}
 }
 
 func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	if b.failNext.Swap(false) {
+		return errors.New("send failed on purpose")
+	}
+	if b.release != nil {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-b.release
+	}
 	err := b.Bind.Send(bufs, ep)
 	if err != nil {
 		b.sendErrors.Add(1)
@@ -189,4 +206,58 @@ func TestDataPathInitiationDuringEndpointChangeIsNotRepeated(t *testing.T) {
 	state.handlePostConfig()
 
 	expectInitiations(t, bind, 1, "initiation from the data path during an endpoint change")
+}
+
+func TestFailedDataPathInitiationDoesNotSuppressEndpointChange(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	bind.failNext.Store(true)
+	if err := peer.SendHandshakeInitiation(false); err == nil {
+		t.Fatal("data path initiation: send did not fail")
+	}
+	state.handlePostConfig()
+
+	expectInitiations(t, bind, 1, "initiation after a failed send")
+}
+
+// The data path is held inside its send while the update runs, so the update has to wait
+// for it and see where it went.
+func TestEndpointChangeWaitsForDataPathInitiation(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	bind.entered = make(chan struct{}, 1)
+	bind.release = make(chan struct{})
+	release := sync.OnceFunc(func() { close(bind.release) })
+	// Registered after the device cleanup, so it runs first and Close is not left waiting.
+	t.Cleanup(release)
+
+	sent := make(chan error, 1)
+	go func() { sent <- peer.SendHandshakeInitiation(false) }()
+	<-bind.entered
+
+	configured := make(chan struct{})
+	go func() {
+		state.handlePostConfig()
+		close(configured)
+	}()
+	select {
+	case <-configured:
+		t.Fatal("update finished while an initiation was still being sent")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+
+	if err := <-sent; err != nil {
+		t.Fatalf("data path initiation: %v", err)
+	}
+	<-configured
+	expectInitiations(t, bind, 1, "update during a data path initiation")
 }
