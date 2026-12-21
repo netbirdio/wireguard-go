@@ -32,6 +32,8 @@ type initiationCountingBind struct {
 	failNext atomic.Bool
 	entered  chan struct{}
 	release  chan struct{}
+	// gsoRetried reports each send as delivered by a retry with GSO disabled.
+	gsoRetried atomic.Bool
 }
 
 func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
@@ -54,6 +56,9 @@ func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if len(buf) >= 4 && binary.LittleEndian.Uint32(buf) == MessageInitiationType {
 			b.initiations.Add(1)
 		}
+	}
+	if b.gsoRetried.Load() {
+		return conn.ErrUDPGSODisabled{}
 	}
 	return nil
 }
@@ -260,4 +265,37 @@ func TestEndpointChangeWaitsForDataPathInitiation(t *testing.T) {
 	}
 	<-configured
 	expectInitiations(t, bind, 1, "update during a data path initiation")
+}
+
+func TestInitiationDeliveredByGSORetryCounts(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	bind.gsoRetried.Store(true)
+	if err := peer.SendHandshakeInitiation(false); err != nil {
+		t.Fatalf("data path initiation: %v", err)
+	}
+	state.handlePostConfig()
+
+	expectInitiations(t, bind, 1, "initiation delivered by a retry")
+}
+
+// Replacing the private key drops the pending handshake, so its initiation no longer counts.
+func TestClearedHandshakeInitiatesAgainOnEndpointChange(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	if err := peer.SendHandshakeInitiation(false); err != nil {
+		t.Fatalf("data path initiation: %v", err)
+	}
+	peer.ExpireCurrentKeypairs()
+	state.handlePostConfig()
+
+	expectInitiations(t, bind, 2, "initiation after the pending handshake was cleared")
 }
