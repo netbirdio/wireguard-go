@@ -193,6 +193,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 // RekeyTimeout throttle and lastSentHandshake, and holds the initiation lock.
 func (peer *Peer) sendHandshakeInitiation() error {
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
+	peer.initiation.delivered = false
 
 	msg, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
@@ -220,6 +221,7 @@ func (peer *Peer) sendHandshakeInitiation() error {
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
 	} else {
+		peer.initiation.delivered = true
 		peer.initiation.sentTo = generation
 	}
 	peer.timersHandshakeInitiated()
@@ -252,7 +254,8 @@ func (peer *Peer) initiateOnEndpointChange() error {
 	peer.initiation.Lock()
 	defer peer.initiation.Unlock()
 
-	if peer.initiation.sentTo == peer.endpointGeneration() && peer.awaitingResponse() {
+	current := peer.initiation.delivered && peer.initiation.sentTo == peer.endpointGeneration()
+	if current && peer.awaitingResponse() {
 		return nil
 	}
 	return peer.forceHandshakeInitiation()

@@ -39,8 +39,10 @@ type Peer struct {
 	// endpoint locks, never while holding them.
 	initiation struct {
 		sync.Mutex
-		// sentTo is the endpoint generation the last successful initiation was sent to.
-		sentTo uint64
+		// delivered reports whether the latest initiation was sent, and sentTo the endpoint
+		// generation it went to.
+		delivered bool
+		sentTo    uint64
 	}
 
 	timers struct {

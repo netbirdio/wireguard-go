@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,6 +112,29 @@ func expectInitiations(t *testing.T, bind *initiationCountingBind, want int32, w
 	if got := bind.sendErrors.Load(); got != 0 {
 		t.Fatalf("%s: %d sends were rejected by the bind", what, got)
 	}
+}
+
+// waitBlockedOnLock returns once a goroutine running function is waiting for a mutex, and
+// fails the test if done is closed first.
+func waitBlockedOnLock(t *testing.T, done <-chan struct{}, function string) {
+	t.Helper()
+
+	stacks := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-done:
+			t.Fatalf("%s finished instead of waiting", function)
+		default:
+		}
+		for _, stack := range strings.Split(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			if strings.Contains(stack, function) && strings.Contains(stack, "[sync.Mutex.Lock") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("%s never waited for a lock", function)
 }
 
 // A woken peer is given its endpoint and the persistent keepalive in one update. A second
@@ -253,17 +278,17 @@ func TestEndpointChangeWaitsForDataPathInitiation(t *testing.T) {
 		state.handlePostConfig()
 		close(configured)
 	}()
-	select {
-	case <-configured:
-		t.Fatal("update finished while an initiation was still being sent")
-	case <-time.After(50 * time.Millisecond):
-	}
+	waitBlockedOnLock(t, configured, "initiateOnEndpointChange")
 	release()
 
 	if err := <-sent; err != nil {
 		t.Fatalf("data path initiation: %v", err)
 	}
-	<-configured
+	select {
+	case <-configured:
+	case <-time.After(5 * time.Second):
+		t.Fatal("update did not finish after the send was released")
+	}
 	expectInitiations(t, bind, 1, "update during a data path initiation")
 }
 
@@ -298,4 +323,29 @@ func TestClearedHandshakeInitiatesAgainOnEndpointChange(t *testing.T) {
 	state.handlePostConfig()
 
 	expectInitiations(t, bind, 2, "initiation after the pending handshake was cleared")
+}
+
+// A later initiation that never left must not inherit the delivery of the one before it.
+func TestFailedRetransmissionDoesNotSuppressEndpointChange(t *testing.T) {
+	peerKey := randomPublicKey(t)
+	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
+	peer := dev.LookupPeer(peerKey)
+
+	state := ipcSetPeer{Peer: peer}
+	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
+	if err := peer.SendHandshakeInitiation(false); err != nil {
+		t.Fatalf("data path initiation: %v", err)
+	}
+
+	// Age the send past the throttle, as if the retry timer had come due.
+	peer.handshake.mutex.Lock()
+	peer.handshake.lastSentHandshake = time.Time{}
+	peer.handshake.mutex.Unlock()
+	bind.failNext.Store(true)
+	if err := peer.SendHandshakeInitiation(true); err == nil {
+		t.Fatal("retransmission: send did not fail")
+	}
+	state.handlePostConfig()
+
+	expectInitiations(t, bind, 2, "initiation after a failed retransmission")
 }
