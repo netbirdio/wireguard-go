@@ -8,12 +8,8 @@ package device
 import (
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"net/netip"
-	"runtime"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,26 +25,9 @@ type initiationCountingBind struct {
 	conn.Bind
 	initiations atomic.Int32
 	sendErrors  atomic.Int32
-	// failNext makes the next send fail. entered and release, when set, hold a send
-	// until the test lets it go.
-	failNext atomic.Bool
-	entered  chan struct{}
-	release  chan struct{}
-	// gsoRetried reports each send as delivered by a retry with GSO disabled.
-	gsoRetried atomic.Bool
 }
 
 func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	if b.failNext.Swap(false) {
-		return errors.New("send failed on purpose")
-	}
-	if b.release != nil {
-		select {
-		case b.entered <- struct{}{}:
-		default:
-		}
-		<-b.release
-	}
 	err := b.Bind.Send(bufs, ep)
 	if err != nil {
 		b.sendErrors.Add(1)
@@ -58,9 +37,6 @@ func (b *initiationCountingBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if len(buf) >= 4 && binary.LittleEndian.Uint32(buf) == MessageInitiationType {
 			b.initiations.Add(1)
 		}
-	}
-	if b.gsoRetried.Load() {
-		return conn.ErrUDPGSODisabled{}
 	}
 	return nil
 }
@@ -112,29 +88,6 @@ func expectInitiations(t *testing.T, bind *initiationCountingBind, want int32, w
 	if got := bind.sendErrors.Load(); got != 0 {
 		t.Fatalf("%s: %d sends were rejected by the bind", what, got)
 	}
-}
-
-// waitBlockedOnLock returns once a goroutine running function is waiting for a mutex, and
-// fails the test if done is closed first.
-func waitBlockedOnLock(t *testing.T, done <-chan struct{}, function string) {
-	t.Helper()
-
-	stacks := make([]byte, 1<<20)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case <-done:
-			t.Fatalf("%s finished instead of waiting", function)
-		default:
-		}
-		for _, stack := range strings.Split(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
-			if strings.Contains(stack, function) && strings.Contains(stack, "[sync.Mutex.Lock") {
-				return
-			}
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("%s never waited for a lock", function)
 }
 
 // A woken peer is given its endpoint and the persistent keepalive in one update. A second
@@ -219,133 +172,4 @@ func TestEndpointAfterClearOverUAPISendsOneInitiation(t *testing.T) {
 		t.Fatalf("set endpoint: %v", err)
 	}
 	expectInitiations(t, bind, 1, "endpoint set after clearing it")
-}
-
-// An outbound packet can start a handshake after the new endpoint is stored but before the
-// update's own initiation runs. The steps are driven by hand to hit that window.
-func TestDataPathInitiationDuringEndpointChangeIsNotRepeated(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	if err := peer.SendHandshakeInitiation(false); err != nil {
-		t.Fatalf("data path initiation: %v", err)
-	}
-	state.handlePostConfig()
-
-	expectInitiations(t, bind, 1, "initiation from the data path during an endpoint change")
-}
-
-func TestFailedDataPathInitiationDoesNotSuppressEndpointChange(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	bind.failNext.Store(true)
-	if err := peer.SendHandshakeInitiation(false); err == nil {
-		t.Fatal("data path initiation: send did not fail")
-	}
-	state.handlePostConfig()
-
-	expectInitiations(t, bind, 1, "initiation after a failed send")
-}
-
-// The data path is held inside its send while the update runs, so the update has to wait
-// for it and see where it went.
-func TestEndpointChangeWaitsForDataPathInitiation(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	bind.entered = make(chan struct{}, 1)
-	bind.release = make(chan struct{})
-	release := sync.OnceFunc(func() { close(bind.release) })
-	// Registered after the device cleanup, so it runs first and Close is not left waiting.
-	t.Cleanup(release)
-
-	sent := make(chan error, 1)
-	go func() { sent <- peer.SendHandshakeInitiation(false) }()
-	<-bind.entered
-
-	configured := make(chan struct{})
-	go func() {
-		state.handlePostConfig()
-		close(configured)
-	}()
-	waitBlockedOnLock(t, configured, "initiateOnEndpointChange")
-	release()
-
-	if err := <-sent; err != nil {
-		t.Fatalf("data path initiation: %v", err)
-	}
-	select {
-	case <-configured:
-	case <-time.After(5 * time.Second):
-		t.Fatal("update did not finish after the send was released")
-	}
-	expectInitiations(t, bind, 1, "update during a data path initiation")
-}
-
-func TestInitiationDeliveredByGSORetryCounts(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	bind.gsoRetried.Store(true)
-	if err := peer.SendHandshakeInitiation(false); err != nil {
-		t.Fatalf("data path initiation: %v", err)
-	}
-	state.handlePostConfig()
-
-	expectInitiations(t, bind, 1, "initiation delivered by a retry")
-}
-
-// Replacing the private key drops the pending handshake, so its initiation no longer counts.
-func TestClearedHandshakeInitiatesAgainOnEndpointChange(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	if err := peer.SendHandshakeInitiation(false); err != nil {
-		t.Fatalf("data path initiation: %v", err)
-	}
-	peer.ExpireCurrentKeypairs()
-	state.handlePostConfig()
-
-	expectInitiations(t, bind, 2, "initiation after the pending handshake was cleared")
-}
-
-// A later initiation that never left must not inherit the delivery of the one before it.
-func TestFailedRetransmissionDoesNotSuppressEndpointChange(t *testing.T) {
-	peerKey := randomPublicKey(t)
-	dev, bind := newInitiationTestDevice(t, peerKey, "endpoint="+idleEndpoint)
-	peer := dev.LookupPeer(peerKey)
-
-	state := ipcSetPeer{Peer: peer}
-	state.endpointChanged = peer.setEndpoint(testEndpoint(t, dev, "127.0.0.1:1"))
-	if err := peer.SendHandshakeInitiation(false); err != nil {
-		t.Fatalf("data path initiation: %v", err)
-	}
-
-	// Age the send past the throttle, as if the retry timer had come due.
-	peer.handshake.mutex.Lock()
-	peer.handshake.lastSentHandshake = time.Time{}
-	peer.handshake.mutex.Unlock()
-	bind.failNext.Store(true)
-	if err := peer.SendHandshakeInitiation(true); err == nil {
-		t.Fatal("retransmission: send did not fail")
-	}
-	state.handlePostConfig()
-
-	expectInitiations(t, bind, 2, "initiation after a failed retransmission")
 }

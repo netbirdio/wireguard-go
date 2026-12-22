@@ -269,9 +269,8 @@ func (peer *ipcSetPeer) handlePostConfig() {
 		// send time, so it goes first: the handshake the keepalive below would start is then
 		// throttled. In the other order both go out, the second one replaces the first one's
 		// handshake state and the response to the first is dropped as stale.
-		// A packet from the data path may already have started one to the new endpoint.
 		if peer.endpointChanged && peer.needsHandshake() {
-			peer.initiateOnEndpointChange()
+			peer.SendHandshakeInitiationOnEndpointChange()
 		}
 		if peer.pkaOn {
 			peer.SendKeepalive()

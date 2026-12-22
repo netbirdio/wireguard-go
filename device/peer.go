@@ -31,18 +31,6 @@ type Peer struct {
 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
 		disableRoaming bool
 		cleared        bool
-		// generation counts the times val replaced another endpoint.
-		generation uint64
-	}
-
-	// initiation serializes handshake initiations. It is taken before the handshake and
-	// endpoint locks, never while holding them.
-	initiation struct {
-		sync.Mutex
-		// delivered reports whether the latest initiation was sent, and sentTo the endpoint
-		// generation it went to.
-		delivered bool
-		sentTo    uint64
 	}
 
 	timers struct {

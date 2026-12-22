@@ -188,16 +188,7 @@ func (peer *Peer) setEndpoint(endpoint conn.Endpoint) bool {
 		(peer.endpoint.val != nil && peer.endpoint.val.DstToString() != endpoint.DstToString())
 	peer.endpoint.val = endpoint
 	peer.endpoint.cleared = false
-	if changed {
-		peer.endpoint.generation++
-	}
 	return changed
-}
-
-func (peer *Peer) endpointGeneration() uint64 {
-	peer.endpoint.Lock()
-	defer peer.endpoint.Unlock()
-	return peer.endpoint.generation
 }
 
 func (peer *Peer) setPersistentKeepalive(secs uint32) bool {

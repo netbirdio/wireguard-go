@@ -175,9 +175,6 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	}
 	peer.handshake.mutex.RUnlock()
 
-	peer.initiation.Lock()
-	defer peer.initiation.Unlock()
-
 	peer.handshake.mutex.Lock()
 	if time.Since(peer.handshake.lastSentHandshake) < RekeyTimeout {
 		peer.handshake.mutex.Unlock()
@@ -190,10 +187,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 }
 
 // sendHandshakeInitiation transmits the initiation; the caller owns the
-// RekeyTimeout throttle and lastSentHandshake, and holds the initiation lock.
+// RekeyTimeout throttle and lastSentHandshake.
 func (peer *Peer) sendHandshakeInitiation() error {
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
-	peer.initiation.delivered = false
 
 	msg, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
@@ -208,21 +204,9 @@ func (peer *Peer) sendHandshakeInitiation() error {
 	peer.timersAnyAuthenticatedPacketTraversal()
 	peer.timersAnyAuthenticatedPacketSent()
 
-	// Read before sending: an endpoint replaced in between leaves the older generation
-	// recorded, which costs one more initiation rather than a missing one.
-	generation := peer.endpointGeneration()
-
 	err = peer.SendBuffers([][]byte{packet})
-	var errGSO conn.ErrUDPGSODisabled
-	if errors.As(err, &errGSO) {
-		peer.device.log.Verbosef(err.Error())
-		err = errGSO.RetryErr
-	}
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
-	} else {
-		peer.initiation.delivered = true
-		peer.initiation.sentTo = generation
 	}
 	peer.timersHandshakeInitiated()
 
@@ -242,35 +226,6 @@ func (peer *Peer) needsHandshake() bool {
 // endpoint, skipping the RekeyTimeout throttle since any in-flight retry is
 // timed against the old address.
 func (peer *Peer) SendHandshakeInitiationOnEndpointChange() error {
-	peer.initiation.Lock()
-	defer peer.initiation.Unlock()
-
-	return peer.forceHandshakeInitiation()
-}
-
-// initiateOnEndpointChange is SendHandshakeInitiationOnEndpointChange unless a pending
-// handshake's initiation already went to the current endpoint.
-func (peer *Peer) initiateOnEndpointChange() error {
-	peer.initiation.Lock()
-	defer peer.initiation.Unlock()
-
-	current := peer.initiation.delivered && peer.initiation.sentTo == peer.endpointGeneration()
-	if current && peer.awaitingResponse() {
-		return nil
-	}
-	return peer.forceHandshakeInitiation()
-}
-
-// awaitingResponse reports whether an initiation is pending an answer.
-func (peer *Peer) awaitingResponse() bool {
-	peer.handshake.mutex.RLock()
-	defer peer.handshake.mutex.RUnlock()
-	return peer.handshake.state == handshakeInitiationCreated
-}
-
-// forceHandshakeInitiation sends regardless of RekeyTimeout; the caller holds the
-// initiation lock.
-func (peer *Peer) forceHandshakeInitiation() error {
 	peer.timers.handshakeAttempts.Store(0)
 
 	peer.handshake.mutex.Lock()
